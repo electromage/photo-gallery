@@ -26,7 +26,8 @@ metadata) and **cwebp** (smaller WebP images); without them it falls back to a
 built-in EXIF reader and JPEG.
 
 > **Note:** photos are indexed by capture date, title, tags, and camera details read
-> from **JPEG** EXIF/XMP metadata. JPEG (`.jpg` / `.jpeg`) is the supported input format.
+> from EXIF/XMP metadata. Supported input formats are **JPEG** (`.jpg` / `.jpeg`) and
+> **WebP** (`.webp`, still images; animated WebP isn't supported).
 >
 > **Metadata is read with [ExifTool](https://exiftool.org/)** when the `exiftool`
 > binary is available — it's the most accurate across camera makes, including Nikon
@@ -122,7 +123,7 @@ PHOTO_ROOT=/path/to/your/photos ./photo-gallery
 
 - Put your photos in the photo root, organized into sub-directories. Each directory
   becomes an **album**; photos in the root itself land in the default "Library" album.
-- On startup the app walks the tree, indexes every JPEG, and reads capture date,
+- On startup the app walks the tree, indexes every JPEG and WebP, and reads capture date,
   title, and tags/keywords from EXIF and XMP metadata.
 - The gallery is **read-only and public**. There is no authentication; anyone who can
   reach the port can view and download. Put it behind a reverse proxy (and TLS) if you
@@ -208,9 +209,9 @@ layer. Point elsewhere with `GALLERY_ENV_FILE=/path/to/file`.
 |---|---|
 | `GET /` | Main feed (all photos, newest first). `?q=` full-text filter, `?tag=` exact-keyword filter. |
 | `GET /albums/{album}` | An album and its sub-albums. Combines with `?q=` and `?tag=`. |
-| `GET /media/{path}` | Serves the original image file (indexed JPEGs only; other files and folder listings are never served). |
-| `GET /thumb/{path}` | Small cached JPEG thumbnail (used by the grid/filmstrip). |
-| `GET /preview/{path}` | Medium cached JPEG (≤2048px) shown in the viewer instead of the original. |
+| `GET /media/{path}` | Serves the original image file (indexed JPEG/WebP photos only; other files and folder listings are never served). |
+| `GET /thumb/{path}` | Small cached thumbnail, WebP or JPEG (used by the grid/filmstrip). |
+| `GET /preview/{path}` | Medium cached WebP or JPEG (≤2048px) shown in the viewer instead of the original. |
 | `GET /download/{path}?res=1080p` | Download resized to `720p`, `1080p`, `1440p`, `4k`, or `original`. |
 | `GET /healthz` | Health check; returns `ok`. |
 

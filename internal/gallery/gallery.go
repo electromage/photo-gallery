@@ -35,7 +35,7 @@ import (
 )
 
 var (
-	jpgPattern      = regexp.MustCompile(`(?i)\.(jpe?g)$`)
+	photoPattern    = regexp.MustCompile(`(?i)\.(jpe?g|webp)$`)
 	xmpKeywordRE    = regexp.MustCompile(`<rdf:li>([^<]+)</rdf:li>`)
 	xmpSubjectRE    = regexp.MustCompile(`(?i)dc:subject`)
 	xmpTitleRE      = regexp.MustCompile(`(?s)<dc:title>.*?<rdf:li[^>]*>([^<]+)</rdf:li>.*?</dc:title>`)
@@ -492,7 +492,7 @@ func (g *Gallery) rescan() error {
 			}
 			return nil
 		}
-		if entry.IsDir() || !jpgPattern.MatchString(entry.Name()) {
+		if entry.IsDir() || !photoPattern.MatchString(entry.Name()) {
 			return nil
 		}
 		fi, err := entry.Info()
@@ -923,7 +923,8 @@ type metadata struct {
 }
 
 // metadataPrefixBytes bounds how much of each file is read for metadata. EXIF
-// (capped at 64 KiB), XMP, and the JPEG dimension marker all live near the start,
+// (capped at 64 KiB), XMP, and the JPEG dimension marker all live near the start
+// of a JPEG (a WebP's dimensions do too; its EXIF and XMP are read separately),
 // so reading a prefix instead of the whole file avoids gigabytes of I/O on large
 // libraries of multi-megabyte photos. Files smaller than this are read in full.
 const metadataPrefixBytes = 512 << 10 // 512 KiB
@@ -948,8 +949,15 @@ func readMetadata(path string) (metadata, error) {
 		result.width, result.height = cfg.Width, cfg.Height
 	}
 
-	if len(raw) > 0 {
-		xmpTags, xmpTitle := parseXMP(raw)
+	// JPEG keeps EXIF and XMP near the start, so the prefix holds them. WebP
+	// stores them in chunks after the image data, which are read directly.
+	exifRaw, xmpRaw := raw, raw
+	if isWebP(raw) {
+		exifRaw, xmpRaw = webpMetadata(file)
+	}
+
+	if len(xmpRaw) > 0 {
+		xmpTags, xmpTitle := parseXMP(xmpRaw)
 		result.tags = append(result.tags, xmpTags...)
 		if xmpTitle != "" {
 			result.title = xmpTitle
@@ -957,7 +965,7 @@ func readMetadata(path string) (metadata, error) {
 	}
 
 	var exifData *exif.Exif
-	if data, err := exif.Decode(bytes.NewReader(raw)); err == nil {
+	if data, err := exif.Decode(bytes.NewReader(exifRaw)); len(exifRaw) > 0 && err == nil {
 		exifData = data
 		if takenAt, err := data.DateTime(); err == nil {
 			result.takenAt = takenAt
