@@ -15,9 +15,13 @@ WORKDIR /app
 # them the app falls back to a built-in EXIF reader and JPEG renditions. tini runs
 # as PID 1 so `docker stop` signals reach the app (for a graceful shutdown) and the
 # exiftool helper process is reaped instead of being left as a zombie.
-RUN apk add --no-cache exiftool libwebp-tools tini
+#
+# su-exec lets the entrypoint drop from root to the unprivileged runtime user
+# (PUID/PGID, default 1000:1000) after fixing up cache ownership.
+RUN apk add --no-cache exiftool libwebp-tools tini su-exec
 
 COPY --from=build /out/photo-gallery /app/photo-gallery
+COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 
 EXPOSE 8080
 
@@ -29,5 +33,9 @@ ENV PHOTO_ROOT=/photos
 ENV GALLERY_CACHE=/cache/index.gob
 ENV THUMB_CACHE=/cache/thumbs
 
-ENTRYPOINT ["/sbin/tini", "--"]
+# The gallery runs as this user/group; set them to the owner of your photos if
+# those aren't world-readable. The entrypoint fixes /cache ownership to match.
+ENV PUID=1000 PGID=1000
+
+ENTRYPOINT ["/sbin/tini", "--", "/app/docker-entrypoint.sh"]
 CMD ["/app/photo-gallery"]

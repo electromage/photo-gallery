@@ -11,7 +11,6 @@ import (
 	"image/png"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -124,12 +123,8 @@ func (g *Gallery) HandlePreview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gallery) serveVariant(w http.ResponseWriter, r *http.Request, prefix string, v variant) {
-	rel := strings.TrimPrefix(r.URL.Path, prefix)
-	if unescaped, err := url.PathUnescape(rel); err == nil {
-		rel = unescaped
-	}
-
-	abs, relSlash, ok := g.resolvePhoto(rel)
+	// r.URL.Path is already percent-decoded; don't decode it a second time.
+	abs, relSlash, ok := g.resolvePhoto(strings.TrimPrefix(r.URL.Path, prefix))
 	if !ok {
 		http.NotFound(w, r)
 		return

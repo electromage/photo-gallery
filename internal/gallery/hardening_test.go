@@ -291,3 +291,181 @@ func TestCloseStopsRescans(t *testing.T) {
 		t.Errorf("Rescan after Close = %v, want nil no-op", err)
 	}
 }
+
+func TestPercentInFilenameIsNotDecodedTwice(t *testing.T) {
+	root := t.TempDir()
+	// "a%41.jpg" must not be confused with "aA.jpg" (a second decode of %41).
+	if err := os.WriteFile(filepath.Join(root, "a%41.jpg"), plainJPEG(t, 40, 30), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g, err := New(Config{PhotoRoot: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForIndex(t, g)
+
+	for _, tc := range []struct {
+		name string
+		h    http.HandlerFunc
+		path string
+	}{
+		{"media", g.HandleMedia, "/media/a%2541.jpg"},
+		{"thumb", g.HandleThumb, "/thumb/a%2541.jpg"},
+		{"preview", g.HandlePreview, "/preview/a%2541.jpg"},
+		{"download", g.HandleDownload, "/download/a%2541.jpg?res=720p"},
+	} {
+		rec := httptest.NewRecorder()
+		tc.h(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("%s %s: status %d, want 200", tc.name, tc.path, rec.Code)
+		}
+	}
+}
+
+// slotCheckingWriter records whether a decode slot was still held when the
+// handler started writing the response body.
+type slotCheckingWriter struct {
+	*httptest.ResponseRecorder
+	g            *Gallery
+	heldOnWrite  bool
+	wroteAnyBody bool
+}
+
+func (w *slotCheckingWriter) Write(p []byte) (int, error) {
+	if !w.wroteAnyBody {
+		w.wroteAnyBody = true
+		w.heldOnWrite = len(w.g.decodes) > 0
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestResizedDownloadReleasesSlotBeforeWriting(t *testing.T) {
+	g, _ := newTestGallery(t)
+	w := &slotCheckingWriter{ResponseRecorder: httptest.NewRecorder(), g: g}
+	g.HandleDownload(w, httptest.NewRequest(http.MethodGet, "/download/trip/big.jpg?res=720p", nil))
+	if w.Code != http.StatusOK || !w.wroteAnyBody {
+		t.Fatalf("status %d, wrote body %v", w.Code, w.wroteAnyBody)
+	}
+	if w.heldOnWrite {
+		t.Error("decode slot still held while writing to the client; a slow reader would block other renders")
+	}
+	if w.Header().Get("Content-Length") == "" {
+		t.Error("missing Content-Length on buffered download")
+	}
+}
+
+func TestRescanStopsWithoutPublishingOrSaving(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.jpg"), plainJPEG(t, 40, 30), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cachePath := filepath.Join(t.TempDir(), "index.gob")
+	g, err := New(Config{PhotoRoot: root, CachePath: cachePath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForIndex(t, g)
+	before, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatalf("cache not written by first index: %v", err)
+	}
+
+	// A new photo arrives, then shutdown begins before the rescan runs.
+	if err := os.WriteFile(filepath.Join(root, "b.jpg"), plainJPEG(t, 40, 30), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g.stop()
+	g.rescanMu.Lock()
+	err = g.rescan()
+	g.rescanMu.Unlock()
+	if !errors.Is(err, errStopping) {
+		t.Fatalf("rescan() = %v, want errStopping", err)
+	}
+
+	g.mu.RLock()
+	n := len(g.state.Photos)
+	g.mu.RUnlock()
+	if n != 1 {
+		t.Errorf("published %d photos, want the previous index (1) left untouched", n)
+	}
+	after, _ := os.Stat(cachePath)
+	if !after.ModTime().Equal(before.ModTime()) {
+		t.Error("index cache was rewritten by an aborted rescan")
+	}
+}
+
+func TestCloseInterruptsRunningRescanQuickly(t *testing.T) {
+	g, _ := newTestGallery(t)
+	waitForIndex(t, g)
+	g.rescanMu.Lock() // simulate a long rescan in progress…
+	go func() {
+		// …that notices the stop flag at its next checkpoint and returns.
+		<-g.stopCtx.Done()
+		g.rescanMu.Unlock()
+	}()
+	done := make(chan struct{})
+	go func() { g.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not signal the running rescan to stop")
+	}
+}
+
+func TestUnreadablePathsAreSkippedNotFatal(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission checks don't apply to root")
+	}
+	root := t.TempDir()
+	for _, p := range []string{"ok/a.jpg", "locked/b.jpg", "ok/secret.jpg"} {
+		full := filepath.Join(root, filepath.FromSlash(p))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, plainJPEG(t, 40, 30), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(filepath.Join(root, "ok", "secret.jpg"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(root, "locked"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		os.Chmod(filepath.Join(root, "locked"), 0o755)
+		os.Chmod(filepath.Join(root, "ok", "secret.jpg"), 0o644)
+	})
+
+	g, err := New(Config{PhotoRoot: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForIndex(t, g) // would hang/fail if one unreadable folder sank the index
+
+	g.mu.RLock()
+	var got []string
+	for _, p := range g.state.Photos {
+		got = append(got, p.MediaPath)
+	}
+	_, cachedSecret := g.cache["ok/secret.jpg"]
+	g.mu.RUnlock()
+	if len(got) != 1 || got[0] != "ok/a.jpg" {
+		t.Errorf("indexed %v, want only ok/a.jpg", got)
+	}
+	if cachedSecret {
+		t.Error("unreadable file was cached; it would not be retried once fixed")
+	}
+
+	// Once readable, the file is picked up by the next rescan.
+	os.Chmod(filepath.Join(root, "ok", "secret.jpg"), 0o644)
+	if err := g.Rescan(); err != nil {
+		t.Fatal(err)
+	}
+	g.mu.RLock()
+	n := len(g.state.Photos)
+	g.mu.RUnlock()
+	if n != 2 {
+		t.Errorf("after fixing permissions indexed %d photos, want 2", n)
+	}
+}

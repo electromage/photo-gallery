@@ -55,6 +55,9 @@ func (g *Gallery) warmCache() {
 		}()
 	}
 	for _, p := range photos {
+		if g.stopCtx.Err() != nil {
+			break // shutting down
+		}
 		queue <- p
 	}
 	close(queue)

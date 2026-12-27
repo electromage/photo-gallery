@@ -95,12 +95,15 @@ func main() {
 
 	log.Printf("shutting down")
 	stop() // a second signal now terminates immediately
+	// Stop indexing first, right away: under systemd the exiftool helper gets the
+	// same SIGTERM, and a rescan must not carry on (and save) without it. Requests
+	// don't use exiftool, so they can keep draining afterwards.
+	app.Close()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		log.Printf("graceful shutdown incomplete: %v", err)
 	}
-	app.Close()
 }
 
 func routes(app *gallery.Gallery) http.Handler {

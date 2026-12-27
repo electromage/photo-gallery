@@ -1,13 +1,14 @@
 package gallery
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"image"
 	"image/draw"
 	"image/jpeg"
 	"mime"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -79,15 +80,14 @@ func (g *Gallery) downloadSizeByLabel(label string) (DownloadSize, bool) {
 }
 
 // HandleMedia serves an original photo inline (used by the viewer's loupe). Like
-// the other image routes it only serves JPEGs inside the photo root, so other files
-// that live alongside photos (sidecars, notes, dotfiles) are never exposed and
+// the other image routes it only serves JPEG files inside the photo root — the same
+// set the gallery indexes and shows — so other files kept alongside photos
+// (sidecars, notes, .env and other non-JPEG files) are never exposed and
 // directories are never listed.
 func (g *Gallery) HandleMedia(w http.ResponseWriter, r *http.Request) {
-	rel := strings.TrimPrefix(r.URL.Path, "/media/")
-	if unescaped, err := url.PathUnescape(rel); err == nil {
-		rel = unescaped
-	}
-	absPath, _, ok := g.resolvePhoto(rel)
+	// r.URL.Path is already percent-decoded by net/http; decoding it again would
+	// turn a literal "%41" in a filename into "A".
+	absPath, _, ok := g.resolvePhoto(strings.TrimPrefix(r.URL.Path, "/media/"))
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -108,12 +108,7 @@ func attachment(filename string) string {
 // resolution via the `res` query parameter (e.g. /download/trip/beach.jpg?res=1080p).
 // Without `res`, or with res=original, the untouched file is streamed.
 func (g *Gallery) HandleDownload(w http.ResponseWriter, r *http.Request) {
-	rel := strings.TrimPrefix(r.URL.Path, "/download/")
-	if unescaped, err := url.PathUnescape(rel); err == nil {
-		rel = unescaped
-	}
-
-	absPath, relSlash, ok := g.resolvePhoto(rel)
+	absPath, relSlash, ok := g.resolvePhoto(strings.TrimPrefix(r.URL.Path, "/download/"))
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -135,28 +130,41 @@ func (g *Gallery) HandleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := g.decodes.acquire(r.Context()); err != nil {
-		return // client went away while queued
-	}
-	defer g.decodes.release()
-
-	img, err := loadImageOriented(absPath, g.photoOrient(relSlash))
+	data, err := g.renderDownload(r.Context(), absPath, relSlash, size)
 	if err != nil {
-		http.Error(w, "could not read image", http.StatusInternalServerError)
+		if !isCanceled(err) {
+			http.Error(w, "could not read image", http.StatusInternalServerError)
+		}
 		return
 	}
-
-	resized := fitInside(img, size.Width, size.Height)
-	img = nil // let the full-size decode be collected before encoding
 
 	stem := strings.TrimSuffix(baseName, filepath.Ext(baseName))
 	downloadName := fmt.Sprintf("%s-%s.jpg", stem, size.Label)
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Content-Disposition", attachment(downloadName))
-	if err := jpeg.Encode(w, resized, &jpeg.Options{Quality: 90}); err != nil {
-		// Headers may already be sent; nothing safe to do but stop.
-		return
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = w.Write(data)
+}
+
+// renderDownload decodes, resizes, and JPEG-encodes a photo into memory while
+// holding a decode slot. The slot is released before anything is written to the
+// client, so a slow reader can't hold it (and block other renders) for as long
+// as it takes to drain the response.
+func (g *Gallery) renderDownload(ctx context.Context, absPath, relSlash string, size DownloadSize) ([]byte, error) {
+	if err := g.decodes.acquire(ctx); err != nil {
+		return nil, err // client went away while queued
 	}
+	defer g.decodes.release()
+
+	img, err := loadImageOriented(absPath, g.photoOrient(relSlash))
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, fitInside(img, size.Width, size.Height), &jpeg.Options{Quality: 90}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // resolvePhoto validates a request-supplied relative path and maps it to an
