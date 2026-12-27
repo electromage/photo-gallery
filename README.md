@@ -93,7 +93,7 @@ docker compose up -d --build
 
 ## Running without Docker
 
-Requires [Go 1.23+](https://go.dev/dl/). Optionally install **ExifTool** (full
+Requires [Go 1.27+](https://go.dev/dl/). Optionally install **ExifTool** (full
 metadata) and **cwebp** (smaller WebP images) — both recommended; see the notes above.
 
 ```bash

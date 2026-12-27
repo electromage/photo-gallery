@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/draw"
 	"image/jpeg"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -77,6 +78,32 @@ func (g *Gallery) downloadSizeByLabel(label string) (DownloadSize, bool) {
 	return DownloadSize{}, false
 }
 
+// HandleMedia serves an original photo inline (used by the viewer's loupe). Like
+// the other image routes it only serves JPEGs inside the photo root, so other files
+// that live alongside photos (sidecars, notes, dotfiles) are never exposed and
+// directories are never listed.
+func (g *Gallery) HandleMedia(w http.ResponseWriter, r *http.Request) {
+	rel := strings.TrimPrefix(r.URL.Path, "/media/")
+	if unescaped, err := url.PathUnescape(rel); err == nil {
+		rel = unescaped
+	}
+	absPath, _, ok := g.resolvePhoto(rel)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	http.ServeFile(w, r, absPath)
+}
+
+// attachment builds a Content-Disposition header for downloading as filename,
+// encoding non-ASCII names per RFC 2231 so browsers show them correctly.
+func attachment(filename string) string {
+	if v := mime.FormatMediaType("attachment", map[string]string{"filename": filename}); v != "" {
+		return v
+	}
+	return "attachment"
+}
+
 // HandleDownload serves a photo for download, optionally resized to a named
 // resolution via the `res` query parameter (e.g. /download/trip/beach.jpg?res=1080p).
 // Without `res`, or with res=original, the untouched file is streamed.
@@ -97,7 +124,7 @@ func (g *Gallery) HandleDownload(w http.ResponseWriter, r *http.Request) {
 
 	// Original: stream the file as-is.
 	if res == "" || res == "original" {
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", baseName))
+		w.Header().Set("Content-Disposition", attachment(baseName))
 		http.ServeFile(w, r, absPath)
 		return
 	}
@@ -108,6 +135,11 @@ func (g *Gallery) HandleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := g.decodes.acquire(r.Context()); err != nil {
+		return // client went away while queued
+	}
+	defer g.decodes.release()
+
 	img, err := loadImageOriented(absPath, g.photoOrient(relSlash))
 	if err != nil {
 		http.Error(w, "could not read image", http.StatusInternalServerError)
@@ -115,11 +147,12 @@ func (g *Gallery) HandleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resized := fitInside(img, size.Width, size.Height)
+	img = nil // let the full-size decode be collected before encoding
 
 	stem := strings.TrimSuffix(baseName, filepath.Ext(baseName))
 	downloadName := fmt.Sprintf("%s-%s.jpg", stem, size.Label)
 	w.Header().Set("Content-Type", "image/jpeg")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", downloadName))
+	w.Header().Set("Content-Disposition", attachment(downloadName))
 	if err := jpeg.Encode(w, resized, &jpeg.Options{Quality: 90}); err != nil {
 		// Headers may already be sent; nothing safe to do but stop.
 		return
@@ -207,66 +240,54 @@ func toRGBA(img image.Image) *image.RGBA {
 	return dst
 }
 
-func flipH(img image.Image) image.Image {
+// remap returns a dstW×dstH image where each destination pixel (dx, dy) is
+// copied from the source pixel at at(dx, dy). It works on the raw Pix buffers
+// rather than At/Set, which box every pixel through the color interface and are
+// many times slower on multi-megapixel photos.
+func remap(img image.Image, dstW, dstH int, at func(dx, dy int) (sx, sy int)) *image.RGBA {
 	src := toRGBA(img)
-	w, h := src.Rect.Dx(), src.Rect.Dy()
-	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			dst.Set(w-1-x, y, src.At(src.Rect.Min.X+x, src.Rect.Min.Y+y))
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	for dy := 0; dy < dstH; dy++ {
+		row := dst.Pix[dy*dst.Stride:]
+		for dx := 0; dx < dstW; dx++ {
+			sx, sy := at(dx, dy)
+			so := src.PixOffset(src.Rect.Min.X+sx, src.Rect.Min.Y+sy)
+			copy(row[dx*4:dx*4+4], src.Pix[so:so+4])
 		}
 	}
 	return dst
+}
+
+func dims(img image.Image) (int, int) {
+	b := img.Bounds()
+	return b.Dx(), b.Dy()
+}
+
+func flipH(img image.Image) image.Image {
+	w, h := dims(img)
+	return remap(img, w, h, func(x, y int) (int, int) { return w - 1 - x, y })
 }
 
 func flipV(img image.Image) image.Image {
-	src := toRGBA(img)
-	w, h := src.Rect.Dx(), src.Rect.Dy()
-	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			dst.Set(x, h-1-y, src.At(src.Rect.Min.X+x, src.Rect.Min.Y+y))
-		}
-	}
-	return dst
+	w, h := dims(img)
+	return remap(img, w, h, func(x, y int) (int, int) { return x, h - 1 - y })
 }
 
 func rotate180(img image.Image) image.Image {
-	src := toRGBA(img)
-	w, h := src.Rect.Dx(), src.Rect.Dy()
-	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			dst.Set(w-1-x, h-1-y, src.At(src.Rect.Min.X+x, src.Rect.Min.Y+y))
-		}
-	}
-	return dst
+	w, h := dims(img)
+	return remap(img, w, h, func(x, y int) (int, int) { return w - 1 - x, h - 1 - y })
 }
 
-// rotate90 rotates 90° clockwise.
+// rotate90 rotates 90° clockwise: destination (x, y) comes from source (y, h-1-x).
 func rotate90(img image.Image) image.Image {
-	src := toRGBA(img)
-	w, h := src.Rect.Dx(), src.Rect.Dy()
-	dst := image.NewRGBA(image.Rect(0, 0, h, w))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			dst.Set(h-1-y, x, src.At(src.Rect.Min.X+x, src.Rect.Min.Y+y))
-		}
-	}
-	return dst
+	w, h := dims(img)
+	return remap(img, h, w, func(x, y int) (int, int) { return y, h - 1 - x })
 }
 
-// rotate270 rotates 90° counter-clockwise.
+// rotate270 rotates 90° counter-clockwise: destination (x, y) comes from source (w-1-y, x).
 func rotate270(img image.Image) image.Image {
-	src := toRGBA(img)
-	w, h := src.Rect.Dx(), src.Rect.Dy()
-	dst := image.NewRGBA(image.Rect(0, 0, h, w))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			dst.Set(y, w-1-x, src.At(src.Rect.Min.X+x, src.Rect.Min.Y+y))
-		}
-	}
-	return dst
+	w, h := dims(img)
+	return remap(img, h, w, func(x, y int) (int, int) { return w - 1 - y, x })
 }
 
 // fitInside scales img down proportionally to fit within maxW×maxH. Images

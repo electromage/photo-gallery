@@ -2,11 +2,14 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/electromage/photo-gallery/internal/gallery"
@@ -46,20 +49,63 @@ func main() {
 		log.Fatalf("unable to index photos: %v", err)
 	}
 
+	// Stop on SIGINT (Ctrl-C) or SIGTERM (docker stop, systemctl stop).
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	if refreshInterval > 0 {
 		go func() {
 			ticker := time.NewTicker(refreshInterval)
 			defer ticker.Stop()
-			for range ticker.C {
-				if err := app.Rescan(); err != nil {
-					log.Printf("background rescan failed: %v", err)
+			for {
+				select {
+				case <-ticker.C:
+					if err := app.Rescan(); err != nil {
+						log.Printf("background rescan failed: %v", err)
+					}
+				case <-ctx.Done():
+					return
 				}
 			}
 		}()
 	}
 
+	server := &http.Server{
+		Addr:    addr,
+		Handler: securityHeaders(routes(app)),
+		// Bound how long a client may take to send request headers, so slow or
+		// stalled connections (slowloris) can't pile up. There is deliberately no
+		// WriteTimeout: it would cut off large original downloads on slow links.
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
+
+	serveErr := make(chan error, 1)
+	go func() {
+		log.Printf("photo gallery listening on %s and serving %s", addr, photoRoot)
+		serveErr <- server.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serveErr:
+		app.Close()
+		log.Fatal(err) // e.g. the port is already in use
+	case <-ctx.Done():
+	}
+
+	log.Printf("shutting down")
+	stop() // a second signal now terminates immediately
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Printf("graceful shutdown incomplete: %v", err)
+	}
+	app.Close()
+}
+
+func routes(app *gallery.Gallery) http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("/media/", http.StripPrefix("/media/", http.FileServer(http.FS(os.DirFS(photoRoot)))))
+	mux.HandleFunc("/media/", app.HandleMedia)
 	mux.HandleFunc("/thumb/", app.HandleThumb)
 	mux.HandleFunc("/preview/", app.HandlePreview)
 	mux.HandleFunc("/download/", app.HandleDownload)
@@ -69,11 +115,20 @@ func main() {
 		_, _ = w.Write([]byte("ok"))
 	})
 	mux.HandleFunc("/", app.HandleIndex)
+	return mux
+}
 
-	log.Printf("photo gallery listening on %s and serving %s", addr, photoRoot)
-	if err := http.ListenAndServe(addr, mux); err != nil {
-		log.Fatal(err)
-	}
+// securityHeaders adds response headers that cost nothing for a public gallery:
+// no MIME sniffing, no framing by other sites (clickjacking), and no full URLs
+// (which carry search terms) leaked to other origins in the Referer header.
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Content-Security-Policy", "frame-ancestors 'self'")
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func getenv(key, fallback string) string {

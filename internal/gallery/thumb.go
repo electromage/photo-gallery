@@ -2,6 +2,7 @@ package gallery
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // variant is a cached, resized rendition of a photo. Two are served: a small
@@ -138,36 +140,69 @@ func (g *Gallery) serveVariant(w http.ResponseWriter, r *http.Request, prefix st
 		return
 	}
 
-	w.Header().Set("Cache-Control", "public, max-age=604800") // 7 days
-
 	// Serve from the disk cache when a fresh rendition (in the current format)
 	// already exists.
-	if g.thumbDir != "" {
-		ext := g.imageExt()
-		cached := filepath.Join(g.thumbDir, v.cacheName(relSlash, ext))
-		if ci, err := os.Stat(cached); err == nil && !ci.ModTime().Before(info.ModTime()) {
-			w.Header().Set("Content-Type", contentTypeForExt(ext))
-			http.ServeFile(w, r, cached)
-			return
-		}
+	if cached, ok := g.cachedRendition(v, relSlash, info.ModTime()); ok {
+		w.Header().Set("Cache-Control", "public, max-age=604800") // 7 days
+		w.Header().Set("Content-Type", contentTypeForExt(g.imageExt()))
+		http.ServeFile(w, r, cached)
+		return
 	}
 
+	out, err := g.renders.do(r.Context(), v.tag+":"+relSlash, func(ctx context.Context) (rendition, error) {
+		if err := g.decodes.acquire(ctx); err != nil {
+			return rendition{}, err
+		}
+		defer g.decodes.release()
+		return g.renderVariant(abs, relSlash, info.ModTime(), v)
+	})
+	if err != nil {
+		if !isCanceled(err) {
+			log.Printf("render %s %s: %v", v.tag, relSlash, err)
+			http.Error(w, "could not render image", http.StatusInternalServerError)
+		}
+		return
+	}
+
+	w.Header().Set("Cache-Control", "public, max-age=604800") // 7 days
+	w.Header().Set("Content-Type", contentTypeForExt(out.ext))
+	_, _ = w.Write(out.data)
+}
+
+// cachedRendition returns the path of a cached rendition of v that is at least as
+// new as the original, if one exists.
+func (g *Gallery) cachedRendition(v variant, relSlash string, origMod time.Time) (string, bool) {
+	if g.thumbDir == "" {
+		return "", false
+	}
+	cached := filepath.Join(g.thumbDir, v.cacheName(relSlash, g.imageExt()))
+	if ci, err := os.Stat(cached); err == nil && !ci.ModTime().Before(origMod) {
+		return cached, true
+	}
+	return "", false
+}
+
+// renderVariant decodes, resizes, and encodes one rendition, writing it to the
+// disk cache. Callers must hold a decode slot.
+func (g *Gallery) renderVariant(abs, relSlash string, origMod time.Time, v variant) (rendition, error) {
+	// A render that finished just before this one started may have cached it.
+	if cached, ok := g.cachedRendition(v, relSlash, origMod); ok {
+		if data, err := os.ReadFile(cached); err == nil {
+			return rendition{data: data, ext: g.imageExt()}, nil
+		}
+	}
 	img, err := loadImageOriented(abs, g.photoOrient(relSlash))
 	if err != nil {
-		http.Error(w, "could not read image", http.StatusInternalServerError)
-		return
+		return rendition{}, err
 	}
 	data, ext, err := g.encodeImage(fitInside(img, v.maxW, v.maxH), v.quality)
 	if err != nil {
-		http.Error(w, "could not render image", http.StatusInternalServerError)
-		return
+		return rendition{}, err
 	}
 	if g.thumbDir != "" {
 		writeCacheFile(g.thumbDir, v.cacheName(relSlash, ext), data)
 	}
-
-	w.Header().Set("Content-Type", contentTypeForExt(ext))
-	_, _ = w.Write(data)
+	return rendition{data: data, ext: ext}, nil
 }
 
 // imageExt is the file extension/format used for generated renditions.

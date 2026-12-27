@@ -1,6 +1,7 @@
 package gallery
 
 import (
+	"context"
 	"log"
 	"os"
 	"path/filepath"
@@ -30,13 +31,9 @@ func (g *Gallery) warmCache() {
 		return
 	}
 
-	workers := runtime.NumCPU() / 2
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > 4 {
-		workers = 4 // leave headroom for serving requests
-	}
+	// Warming shares the request decode budget; leave a slot free so visitors
+	// aren't queued behind a full warm pass.
+	workers := min(max(runtime.NumCPU()/2, 1), max(cap(g.decodes)-1, 1))
 
 	start := time.Now()
 	var generated, done int64
@@ -88,6 +85,9 @@ func (g *Gallery) warmPhoto(p Photo) int {
 	if len(missing) == 0 {
 		return 0
 	}
+
+	_ = g.decodes.acquire(context.Background()) // never fails without a deadline
+	defer g.decodes.release()
 
 	img, err := loadImageOriented(abs, p.Orient) // single decode for all missing variants
 	if err != nil {

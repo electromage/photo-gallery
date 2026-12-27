@@ -43,6 +43,9 @@ var (
 	xpKeywordsField = exif.XPKeywords
 )
 
+// lookPath finds optional helper binaries; tests replace it to pin the output format.
+var lookPath = exec.LookPath
+
 // Config holds the gallery's settings. Add fields here as configuration grows;
 // main wires each one from an environment variable (optionally via a .env file).
 type Config struct {
@@ -82,7 +85,11 @@ type Gallery struct {
 	cache map[string]cacheEntry // key: MediaPath; lets rescans skip unchanged files
 
 	rescanMu sync.Mutex // serializes rescans so overlapping ticks are skipped
+	closed   bool       // set by Close (under rescanMu); later rescans are no-ops
 	warmMu   sync.Mutex // ensures only one cache-warm pass runs at a time
+
+	decodes decodeLimiter // bounds concurrent full-size decodes (memory)
+	renders flightGroup   // dedupes concurrent renders of the same rendition
 }
 
 // cacheEntry remembers a processed photo along with the file stats used to decide
@@ -286,6 +293,7 @@ func New(cfg Config) (*Gallery, error) {
 			quality: clampQuality(cfg.PreviewQuality, defaultPreviewQuality),
 		},
 		downloadSizes: downloadSizes,
+		decodes:       newDecodeLimiter(maxConcurrentDecodes()),
 	}
 	// exiftool gives the most accurate metadata (including Nikon/Canon maker-note
 	// details like lens names) across camera makes and edited/exported files. If the
@@ -298,7 +306,7 @@ func New(cfg Config) (*Gallery, error) {
 
 	// cwebp yields smaller thumbnails/previews at equal quality. Without it,
 	// renditions are encoded as JPEG.
-	if path, err := exec.LookPath("cwebp"); err == nil {
+	if path, err := lookPath("cwebp"); err == nil {
 		g.cwebp = path
 	} else {
 		log.Printf("cwebp not found, thumbnails/previews will be JPEG (install libwebp for smaller WebP): %v", err)
@@ -398,6 +406,9 @@ func (g *Gallery) Rescan() error {
 		return nil // a rescan is already running
 	}
 	defer g.rescanMu.Unlock()
+	if g.closed {
+		return nil // shutting down; the exiftool process is gone
+	}
 
 	start := time.Now()
 	info, err := os.Stat(g.root)
@@ -679,21 +690,6 @@ func buildPhoto(absPath, relPath, albumPath string, modTime time.Time, md metada
 	return photo
 }
 
-// extractMetadata returns a photo's metadata using exiftool when available, or the
-// built-in reader as a fallback (the two produce equivalent metadata structs).
-func (g *Gallery) extractMetadata(absPath string) metadata {
-	if g.et != nil {
-		results := g.et.ExtractMetadata(absPath)
-		if len(results) == 1 && results[0].Err == nil {
-			return metadataFromExiftool(results[0])
-		}
-	}
-	if md, err := readMetadata(absPath); err == nil {
-		return md
-	}
-	return metadata{}
-}
-
 // extractExifBatch runs exiftool over the files that need processing, in chunks,
 // returning metadata keyed by absolute path. Returns nil when exiftool is absent
 // (callers then fall back to the built-in reader per file).
@@ -732,10 +728,15 @@ func (g *Gallery) photoOrient(mediaPath string) int {
 	return 1
 }
 
-// Close releases the exiftool subprocess, if any.
+// Close releases the exiftool subprocess, if any. It waits for an in-progress
+// rescan to finish first (it may be using exiftool) and stops later rescans.
 func (g *Gallery) Close() {
+	g.rescanMu.Lock()
+	defer g.rescanMu.Unlock()
+	g.closed = true
 	if g.et != nil {
 		_ = g.et.Close()
+		g.et = nil
 	}
 }
 
