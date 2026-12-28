@@ -190,6 +190,7 @@ layer. Point elsewhere with `GALLERY_ENV_FILE=/path/to/file`.
 | `SITE_TITLE` | `Photo Gallery` | Title shown in the page `<title>` and the header |
 | `PHOTO_ROOT` | `./photos` | Directory to index and serve (set to `/photos` inside the container) |
 | `SITE_DOMAIN` | _(unset)_ | Public base URL, e.g. `https://photos.example.com`. When set, pages get canonical + Open Graph tags, so shared photo links (`?photo=…`) show a preview with the image |
+| `SITE_FOOTER` | _(unset)_ | Text shown at the bottom of every page and in the photo viewer, e.g. `© {year} Your Name. All rights reserved.` (`{year}` becomes the current year) |
 | `ADDR` | `:8080` | Address/port to listen on |
 | `GALLERY_REFRESH` | `2m` | How often to rescan for changes (Go duration, e.g. `30s`, `5m`; `0` disables) |
 | `GALLERY_CACHE` | `gallery-cache.gob` | Path to the persisted index cache (`/cache/index.gob` in the Docker image). Set empty to disable persistence |

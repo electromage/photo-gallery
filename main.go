@@ -39,6 +39,7 @@ func main() {
 		WarmCache:      boolEnv("WARM_CACHE", false),
 		Title:          getenv("SITE_TITLE", "Photo Gallery"),
 		Domain:         getenv("SITE_DOMAIN", ""),
+		Footer:         getenv("SITE_FOOTER", ""),
 		ThumbHeight:    intEnv("THUMB_HEIGHT", 0),
 		ThumbQuality:   intEnv("THUMB_QUALITY", 0),
 		PreviewMax:     intEnv("PREVIEW_MAX", 0),
