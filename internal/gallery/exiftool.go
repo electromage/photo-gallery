@@ -106,8 +106,9 @@ func (e *exifTool) extract(ctx context.Context, files []string) ([]exifResult, e
 	progress := make(chan struct{}, 1)
 	finished := make(chan struct{})
 	defer close(finished)
-	go func() { // watchdog
-		t := time.NewTimer(exifFileTimeout)
+	timeout := exifFileTimeout // read once: the watchdog may outlive this call briefly
+	go func() {                // watchdog
+		t := time.NewTimer(timeout)
 		defer t.Stop()
 		for {
 			select {
@@ -123,7 +124,7 @@ func (e *exifTool) extract(ctx context.Context, files []string) ([]exifResult, e
 				e.kill()
 				return
 			case <-progress:
-				t.Reset(exifFileTimeout)
+				t.Reset(timeout)
 			}
 		}
 	}()

@@ -35,7 +35,7 @@ import (
 )
 
 var (
-	jpgPattern      = regexp.MustCompile(`(?i)\.(jpe?g)$`)
+	photoPattern    = regexp.MustCompile(`(?i)\.(jpe?g|webp)$`)
 	xmpKeywordRE    = regexp.MustCompile(`<rdf:li>([^<]+)</rdf:li>`)
 	xmpSubjectRE    = regexp.MustCompile(`(?i)dc:subject`)
 	xmpTitleRE      = regexp.MustCompile(`(?s)<dc:title>.*?<rdf:li[^>]*>([^<]+)</rdf:li>.*?</dc:title>`)
@@ -117,8 +117,10 @@ type fileJob struct {
 
 // cacheVersion is bumped when the persisted format changes so stale files on disk
 // are ignored rather than misread. v2: added Photo.Orient and made Width/Height
-// orientation-corrected (display) dimensions.
-const cacheVersion = 2
+// orientation-corrected (display) dimensions. v3: dates written with dashes
+// ("2024-05-11 00:10:38") are now read, so photos indexed with the file date in
+// their place are read again.
+const cacheVersion = 3
 
 // persistedEntry / persistedFile are the on-disk (gob) form of the cache. They use
 // exported fields because gob only encodes those; Photo.searchText is unexported
@@ -492,7 +494,7 @@ func (g *Gallery) rescan() error {
 			}
 			return nil
 		}
-		if entry.IsDir() || !jpgPattern.MatchString(entry.Name()) {
+		if entry.IsDir() || !photoPattern.MatchString(entry.Name()) {
 			return nil
 		}
 		fi, err := entry.Info()
@@ -707,10 +709,16 @@ func (g *Gallery) render(w http.ResponseWriter, r *http.Request, currentAlbum st
 		}
 	}
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := g.tmpl.Execute(w, page); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	// Render into a buffer first: a template error can then still become a clean
+	// 500, and a client that disconnects mid-page is not mistaken for one.
+	var buf bytes.Buffer
+	if err := g.tmpl.Execute(&buf, page); err != nil {
+		log.Printf("render %s: %v", r.URL.Path, err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
 	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = buf.WriteTo(w)
 }
 
 // photosPayload serializes the visible photos as JSON for the viewer script.
@@ -923,7 +931,8 @@ type metadata struct {
 }
 
 // metadataPrefixBytes bounds how much of each file is read for metadata. EXIF
-// (capped at 64 KiB), XMP, and the JPEG dimension marker all live near the start,
+// (capped at 64 KiB), XMP, and the JPEG dimension marker all live near the start
+// of a JPEG (a WebP's dimensions do too; its EXIF and XMP are read separately),
 // so reading a prefix instead of the whole file avoids gigabytes of I/O on large
 // libraries of multi-megabyte photos. Files smaller than this are read in full.
 const metadataPrefixBytes = 512 << 10 // 512 KiB
@@ -948,8 +957,15 @@ func readMetadata(path string) (metadata, error) {
 		result.width, result.height = cfg.Width, cfg.Height
 	}
 
-	if len(raw) > 0 {
-		xmpTags, xmpTitle := parseXMP(raw)
+	// JPEG keeps EXIF and XMP near the start, so the prefix holds them. WebP
+	// stores them in chunks after the image data, which are read directly.
+	exifRaw, xmpRaw := raw, raw
+	if isWebP(raw) {
+		exifRaw, xmpRaw = webpMetadata(file)
+	}
+
+	if len(xmpRaw) > 0 {
+		xmpTags, xmpTitle := parseXMP(xmpRaw)
 		result.tags = append(result.tags, xmpTags...)
 		if xmpTitle != "" {
 			result.title = xmpTitle
@@ -957,9 +973,9 @@ func readMetadata(path string) (metadata, error) {
 	}
 
 	var exifData *exif.Exif
-	if data, err := exif.Decode(bytes.NewReader(raw)); err == nil {
+	if data, err := exif.Decode(bytes.NewReader(exifRaw)); len(exifRaw) > 0 && err == nil {
 		exifData = data
-		if takenAt, err := data.DateTime(); err == nil {
+		if takenAt, ok := parseExifTime(firstExifString(data, exif.DateTimeOriginal, exif.DateTimeDigitized, exif.DateTime)); ok {
 			result.takenAt = takenAt
 		}
 		if result.title == "" {
@@ -1108,7 +1124,17 @@ func parseExifTime(v string) (time.Time, bool) {
 	if len(v) < 19 || strings.HasPrefix(v, "0000") {
 		return time.Time{}, false
 	}
-	t, err := time.Parse("2006:01:02 15:04:05", v[:19])
+	// Some editors write the date with dashes or an ISO "T" separator
+	// ("2024-05-11 00:10:38", "2024-05-11T00:10:38") instead of the standard
+	// colons; accept those too rather than falling back to the file's date.
+	b := []byte(v[:19])
+	if b[4] == '-' && b[7] == '-' {
+		b[4], b[7] = ':', ':'
+	}
+	if b[10] == 'T' {
+		b[10] = ' '
+	}
+	t, err := time.Parse("2006:01:02 15:04:05", string(b))
 	if err != nil {
 		return time.Time{}, false
 	}

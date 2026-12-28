@@ -80,9 +80,9 @@ func (g *Gallery) downloadSizeByLabel(label string) (DownloadSize, bool) {
 }
 
 // HandleMedia serves an original photo inline (used by the viewer's loupe). Like
-// the other image routes it only serves JPEG files inside the photo root — the same
-// set the gallery indexes and shows — so other files kept alongside photos
-// (sidecars, notes, .env and other non-JPEG files) are never exposed and
+// the other image routes it only serves JPEG and WebP files inside the photo root —
+// the same set the gallery indexes and shows — so other files kept alongside photos
+// (sidecars, notes, .env and anything else) are never exposed and
 // directories are never listed.
 func (g *Gallery) HandleMedia(w http.ResponseWriter, r *http.Request) {
 	// r.URL.Path is already percent-decoded by net/http; decoding it again would
@@ -169,10 +169,10 @@ func (g *Gallery) renderDownload(ctx context.Context, absPath, relSlash string, 
 
 // resolvePhoto validates a request-supplied relative path and maps it to an
 // absolute path inside the gallery root. It rejects traversal outside the root,
-// non-JPEG files, and anything that is not a regular file.
+// files that are not JPEG or WebP photos, and anything that is not a regular file.
 func (g *Gallery) resolvePhoto(rel string) (absPath, relSlash string, ok bool) {
 	rel = strings.TrimPrefix(filepath.ToSlash(rel), "/")
-	if rel == "" || !jpgPattern.MatchString(rel) {
+	if rel == "" || !photoPattern.MatchString(rel) {
 		return "", "", false
 	}
 
@@ -197,7 +197,7 @@ func (g *Gallery) resolvePhoto(rel string) (absPath, relSlash string, ok bool) {
 	return abs, filepath.ToSlash(cleaned), true
 }
 
-// loadImageOriented decodes a JPEG and applies the given EXIF orientation so the
+// loadImageOriented decodes a JPEG or WebP and applies the given EXIF orientation so the
 // re-encoded output is upright (re-encoding otherwise discards EXIF). The
 // orientation comes from the index, which was read by exiftool or the built-in
 // reader when the photo was scanned.
@@ -208,9 +208,12 @@ func loadImageOriented(path string, orient int) (image.Image, error) {
 	}
 	defer file.Close()
 
-	img, err := jpeg.Decode(file)
+	img, format, err := image.Decode(file)
 	if err != nil {
 		return nil, err
+	}
+	if format != "jpeg" {
+		img = flattenAlpha(img) // JPEG has no alpha; WebP can
 	}
 	return applyOrientation(img, orient), nil
 }

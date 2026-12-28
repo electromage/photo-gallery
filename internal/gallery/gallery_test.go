@@ -234,3 +234,39 @@ func TestCachePersistsAndReusesAcrossRestart(t *testing.T) {
 		t.Fatalf("search on cached photo failed; searchText not rebuilt (got %d)", len(got))
 	}
 }
+
+func TestParseExifTimeAcceptsCommonVariants(t *testing.T) {
+	want := time.Date(2024, 5, 11, 0, 10, 38, 0, time.UTC)
+	for _, v := range []string{
+		"2024:05:11 00:10:38",
+		"2024:05:11 00:10:38.25",
+		"2024:05:11 00:10:38-07:00",
+		"2024-05-11 00:10:38", // dashes, as some editors write it
+		"2024-05-11T00:10:38",
+		"2024:05:11T00:10:38",
+	} {
+		got, ok := parseExifTime(v)
+		if !ok || !got.Equal(want) {
+			t.Errorf("parseExifTime(%q) = %v, %v; want %v", v, got, ok, want)
+		}
+	}
+	for _, v := range []string{"", "0000:00:00 00:00:00", "2024-05-11", "not a date at all!!", "2024/05/11 00:10:38"} {
+		if got, ok := parseExifTime(v); ok {
+			t.Errorf("parseExifTime(%q) = %v, want no date", v, got)
+		}
+	}
+}
+
+func TestBuiltInReaderAcceptsDashedExifDate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dashed.jpg")
+	if err := os.WriteFile(path, testJPEG(t, "2024-05-11 00:10:38", nil, ""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	md, err := readMetadata(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := time.Date(2024, 5, 11, 0, 10, 38, 0, time.UTC); !md.takenAt.Equal(want) {
+		t.Errorf("takenAt = %v, want %v", md.takenAt, want)
+	}
+}
