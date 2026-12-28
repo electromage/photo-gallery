@@ -56,6 +56,7 @@ type Config struct {
 	WarmCache  bool   // pre-generate thumbnails/previews in the background after indexing
 	Title      string // site title (page <title> and header); defaults to "Photo Gallery"
 	Domain     string // public base URL, e.g. https://photos.example.com; enables canonical/OG tags
+	Footer     string // text shown at the bottom of every page, e.g. a copyright notice; "{year}" becomes the current year
 
 	ThumbHeight    int            // thumbnail max height in px (0 = default)
 	ThumbQuality   int            // thumbnail JPEG/WebP quality 1-100 (0 = default)
@@ -72,6 +73,7 @@ type Gallery struct {
 	cwebp     string // path to the cwebp binary; "" encodes renditions as JPEG
 	title     string
 	domain    string
+	footer    string
 
 	thumbV        variant
 	previewV      variant
@@ -198,6 +200,7 @@ type pageData struct {
 	Canonical        string // absolute URL of this page (only when Domain is set)
 	OGTitle          string // Open Graph title (photo-specific for deep links)
 	OGImage          string // Open Graph image (absolute) for a deep-linked photo
+	Footer           string // footer text (e.g. a copyright notice); "" hides the footer
 }
 
 // gridItem is one entry in the rendered grid: either a section header (Header set)
@@ -292,6 +295,7 @@ func New(cfg Config) (*Gallery, error) {
 		warm:      cfg.WarmCache,
 		title:     title,
 		domain:    strings.TrimRight(strings.TrimSpace(cfg.Domain), "/"),
+		footer:    strings.TrimSpace(cfg.Footer),
 		tmpl:      tmpl,
 		indexTmpl: indexTmpl,
 		cache:     map[string]cacheEntry{},
@@ -686,6 +690,7 @@ func (g *Gallery) render(w http.ResponseWriter, r *http.Request, currentAlbum st
 		ActionURL:    "/",
 		Title:        g.title,
 		OGTitle:      g.title,
+		Footer:       strings.ReplaceAll(g.footer, "{year}", strconv.Itoa(time.Now().Year())),
 	}
 	if currentAlbum != "" {
 		page.ActionURL = "/albums/" + escapePath(currentAlbum)
@@ -1739,6 +1744,14 @@ const pageTemplate = `<!doctype html>
     .v-info .v-tags a { background:#26262b; color:var(--fg); border-radius:999px; padding:4px 10px; font-size:.78rem; cursor:pointer; }
     .v-info .v-tags a:hover { background:var(--hi); color:#0b0b0d; }
 
+    .site-footer { position:fixed; left:0; right:0; bottom:0; z-index:40; padding:8px 16px; text-align:center;
+      font-size:.78rem; color:var(--muted); background:rgba(11,11,13,.85); border-top:1px solid var(--line);
+      -webkit-backdrop-filter:blur(8px); backdrop-filter:blur(8px); }
+    .footer-space { height:44px; }
+    .site-footer ~ .toast { bottom:56px; }
+    .v-footer { position:absolute; right:16px; bottom:10px; z-index:2; max-width:60%; text-align:right;
+      font-size:.75rem; color:rgba(255,255,255,.6); text-shadow:0 1px 3px rgba(0,0,0,.9); pointer-events:none; }
+
     .toast { position:fixed; bottom:24px; left:50%; z-index:70; background:#1b1b1f; color:#fff;
       border:1px solid var(--line); border-radius:10px; padding:10px 16px; font-size:.85rem;
       box-shadow:0 12px 34px rgba(0,0,0,.5); opacity:0; pointer-events:none;
@@ -1824,6 +1837,7 @@ const pageTemplate = `<!doctype html>
         <button class="v-nav v-prev" id="v-prev" aria-label="Previous">&lsaquo;</button>
         <img id="v-img" alt="">
         <button class="v-nav v-next" id="v-next" aria-label="Next">&rsaquo;</button>
+        {{if .Footer}}<div class="v-footer">{{.Footer}}</div>{{end}}
       </div>
       <div class="filmstrip" id="filmstrip"></div>
     </div>
@@ -1835,6 +1849,9 @@ const pageTemplate = `<!doctype html>
     </aside>
     <div class="loupe" id="loupe" hidden><canvas id="loupe-cv"></canvas></div>
   </div>
+
+  {{if .Footer}}<div class="footer-space"></div>
+  <footer class="site-footer">{{.Footer}}</footer>{{end}}
 
   <div class="toast" id="toast"></div>
 
