@@ -65,6 +65,14 @@ The `pg-cache` volume persists the index so restarts don't re-scan everything (s
 [indexing & performance](#indexing--performance)). It's optional — omit it and each
 fresh container just re-indexes from scratch on start.
 
+The container runs the gallery as an unprivileged user (uid/gid `1000` by default)
+rather than root. It needs to be able to **read your photos**: if they aren't
+world-readable (for example mode `600` files or `700` folders), set `PUID`/`PGID` to
+the photos' owner, e.g. `-e PUID=$(id -u) -e PGID=$(id -g)`. Anything it can't read
+is skipped with a warning in `docker logs`. The `/cache` volume is handed to that
+user automatically on start, including volumes created by older, root-run
+versions of the image.
+
 To update after pulling changes: `docker build -t photo-gallery . && docker rm -f
 photo-gallery` then re-run the command above.
 
@@ -93,7 +101,7 @@ docker compose up -d --build
 
 ## Running without Docker
 
-Requires [Go 1.23+](https://go.dev/dl/). Optionally install **ExifTool** (full
+Requires [Go 1.27+](https://go.dev/dl/). Optionally install **ExifTool** (full
 metadata) and **cwebp** (smaller WebP images) — both recommended; see the notes above.
 
 ```bash
@@ -191,6 +199,7 @@ layer. Point elsewhere with `GALLERY_ENV_FILE=/path/to/file`.
 | `PREVIEW_MAX` | `2048` | Preview max longest edge in px (fullscreen viewer image) |
 | `PREVIEW_QUALITY` | `85` | Preview JPEG/WebP quality (1–100) |
 | `DOWNLOAD_SIZES` | `720p:1280x720,1080p:…` | Download presets as `label:WxH` pairs, comma-separated. "Original" is always also offered |
+| `PUID` / `PGID` | `1000` / `1000` | Docker image only: numeric user/group the gallery runs as. Set to the owner of your photos if they aren't world-readable |
 | `GALLERY_ENV_FILE` | `.env` | Path to the env file to load at startup (must be a real env var, not set in `.env`) |
 
 ## Endpoints
@@ -199,7 +208,7 @@ layer. Point elsewhere with `GALLERY_ENV_FILE=/path/to/file`.
 |---|---|
 | `GET /` | Main feed (all photos, newest first). `?q=` full-text filter, `?tag=` exact-keyword filter. |
 | `GET /albums/{album}` | An album and its sub-albums. Combines with `?q=` and `?tag=`. |
-| `GET /media/{path}` | Serves the original image file. |
+| `GET /media/{path}` | Serves the original image file (indexed JPEGs only; other files and folder listings are never served). |
 | `GET /thumb/{path}` | Small cached JPEG thumbnail (used by the grid/filmstrip). |
 | `GET /preview/{path}` | Medium cached JPEG (≤2048px) shown in the viewer instead of the original. |
 | `GET /download/{path}?res=1080p` | Download resized to `720p`, `1080p`, `1440p`, `4k`, or `original`. |

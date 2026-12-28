@@ -27,7 +27,6 @@ func TestHandleThumbShrinksAndCaches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.cwebp = "" // force JPEG so the assertions below are format-deterministic
 
 	req := httptest.NewRequest(http.MethodGet, "/thumb/trip/big.jpg", nil)
 	rec := httptest.NewRecorder()
@@ -79,7 +78,6 @@ func TestHandlePreviewBoundsLongestEdge(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	g.cwebp = "" // force JPEG so the assertions below are format-deterministic
 	req := httptest.NewRequest(http.MethodGet, "/preview/wide.jpg", nil)
 	rec := httptest.NewRecorder()
 	g.HandlePreview(rec, req)
@@ -112,7 +110,7 @@ func TestWarmCacheGeneratesBothVariants(t *testing.T) {
 	waitForIndex(t, g)
 
 	// Rescan triggers warming asynchronously; poll for both renditions to appear.
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(30 * time.Second) // generous: -race slows decoding ~10x
 	for {
 		entries, _ := os.ReadDir(thumbDir)
 		if len(entries) == 2 {
@@ -134,7 +132,6 @@ func TestSizeChangeRefreshesCache(t *testing.T) {
 
 	reqThumb := func(g *Gallery) image.Image {
 		t.Helper()
-		g.cwebp = "" // deterministic JPEG
 		rec := httptest.NewRecorder()
 		g.HandleThumb(rec, httptest.NewRequest(http.MethodGet, "/thumb/a.jpg", nil))
 		if rec.Code != http.StatusOK {
@@ -162,7 +159,6 @@ func TestSizeChangeRefreshesCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g2.cwebp = ""
 	g2.pruneStaleCache()
 
 	names, _ := os.ReadDir(dir)

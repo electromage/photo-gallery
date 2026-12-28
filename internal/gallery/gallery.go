@@ -2,9 +2,11 @@ package gallery
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"html/template"
@@ -29,7 +31,6 @@ import (
 	"unicode"
 	"unicode/utf16"
 
-	"github.com/barasher/go-exiftool"
 	"github.com/rwcarlsen/goexif/exif"
 )
 
@@ -42,6 +43,9 @@ var (
 	tagFields       = []exif.FieldName{exif.UserComment}
 	xpKeywordsField = exif.XPKeywords
 )
+
+// lookPath finds optional helper binaries; tests replace it to pin the output format.
+var lookPath = exec.LookPath
 
 // Config holds the gallery's settings. Add fields here as configuration grows;
 // main wires each one from an environment variable (optionally via a .env file).
@@ -74,15 +78,26 @@ type Gallery struct {
 	downloadSizes []DownloadSize
 	tmpl          *template.Template
 	indexTmpl     *template.Template
-	et            *exiftool.Exiftool // nil when the exiftool binary is unavailable
+	et            *exifTool // running exiftool process; nil if unavailable or not yet restarted
+	useExiftool   bool      // exiftool was found at startup, so restart it if it dies
 
 	mu    sync.RWMutex
 	state viewModel
 	ready bool                  // set once the first index completes
 	cache map[string]cacheEntry // key: MediaPath; lets rescans skip unchanged files
 
-	rescanMu sync.Mutex // serializes rescans so overlapping ticks are skipped
-	warmMu   sync.Mutex // ensures only one cache-warm pass runs at a time
+	rescanMu   sync.Mutex // serializes rescans so overlapping ticks are skipped
+	closed     bool       // set by Close (under rescanMu); later rescans are no-ops
+	lastIssues string     // last logged unreadable-path summary (under rescanMu)
+	warmMu     sync.Mutex // ensures only one cache-warm pass runs at a time
+
+	// stopCtx is canceled when Close begins: a running rescan aborts at its next
+	// checkpoint and an in-progress exiftool call is killed.
+	stopCtx context.Context
+	stop    context.CancelFunc
+
+	decodes decodeLimiter // bounds concurrent full-size decodes (memory)
+	renders flightGroup   // dedupes concurrent renders of the same rendition
 }
 
 // cacheEntry remembers a processed photo along with the file stats used to decide
@@ -251,7 +266,12 @@ func New(cfg Config) (*Gallery, error) {
 	// in the background so the server can start listening immediately. Large
 	// libraries can take a while to index on first start; the page shows an
 	// "indexing" state until g.ready flips.
-	root := cfg.PhotoRoot
+	// Absolute, so every path handed to exiftool is unambiguous (never mistaken
+	// for an option).
+	root, err := filepath.Abs(cfg.PhotoRoot)
+	if err != nil {
+		return nil, err
+	}
 	if info, err := os.Stat(root); err != nil {
 		return nil, err
 	} else if !info.IsDir() {
@@ -286,19 +306,29 @@ func New(cfg Config) (*Gallery, error) {
 			quality: clampQuality(cfg.PreviewQuality, defaultPreviewQuality),
 		},
 		downloadSizes: downloadSizes,
+		decodes:       newDecodeLimiter(maxConcurrentDecodes()),
 	}
+	g.stopCtx, g.stop = context.WithCancel(context.Background())
 	// exiftool gives the most accurate metadata (including Nikon/Canon maker-note
 	// details like lens names) across camera makes and edited/exported files. If the
 	// binary isn't installed, fall back to the built-in reader.
-	if et, err := exiftool.NewExiftool(exiftool.Buffer(make([]byte, 128*1024), 16*1024*1024)); err != nil {
+	if et, err := startExiftool(); err != nil {
 		log.Printf("exiftool unavailable, using built-in EXIF reader (install exiftool for full metadata incl. lens names): %v", err)
 	} else {
 		g.et = et
+		g.useExiftool = true
+	}
+
+	if g.thumbDir != "" {
+		warnIfNotWritable(g.thumbDir, "THUMB_CACHE")
+	}
+	if g.cachePath != "" {
+		warnIfNotWritable(filepath.Dir(g.cachePath), "GALLERY_CACHE")
 	}
 
 	// cwebp yields smaller thumbnails/previews at equal quality. Without it,
 	// renditions are encoded as JPEG.
-	if path, err := exec.LookPath("cwebp"); err == nil {
+	if path, err := lookPath("cwebp"); err == nil {
 		g.cwebp = path
 	} else {
 		log.Printf("cwebp not found, thumbnails/previews will be JPEG (install libwebp for smaller WebP): %v", err)
@@ -319,6 +349,26 @@ func New(cfg Config) (*Gallery, error) {
 	}()
 	return g, nil
 }
+
+// warnIfNotWritable logs a warning when dir can't be created or written, so a
+// permissions problem (for example a root-owned volume under a non-root container)
+// shows up at startup instead of as silently uncached thumbnails.
+func warnIfNotWritable(dir, setting string) {
+	err := os.MkdirAll(dir, 0o755)
+	if err == nil {
+		var f *os.File
+		if f, err = os.CreateTemp(dir, ".write-test-*"); err == nil {
+			f.Close()
+			os.Remove(f.Name())
+		}
+	}
+	if err != nil {
+		log.Printf("WARNING: %s directory %s is not writable, so it won't be cached: %v", setting, dir, err)
+	}
+}
+
+// errStopping aborts a rescan that is interrupted by Close.
+var errStopping = errors.New("gallery is shutting down")
 
 // loadCache reads a persisted index. It returns nil (start cold) on any problem —
 // missing file, unreadable data, or a version mismatch — never an error.
@@ -398,6 +448,22 @@ func (g *Gallery) Rescan() error {
 		return nil // a rescan is already running
 	}
 	defer g.rescanMu.Unlock()
+	if g.closed {
+		return nil // shutting down; the exiftool process is gone
+	}
+	err := g.rescan()
+	if errors.Is(err, errStopping) {
+		log.Printf("rescan stopped: shutting down (partial results discarded)")
+		return nil
+	}
+	return err
+}
+
+// rescan does the work of Rescan; the caller holds rescanMu. It checks
+// g.stopCtx between steps and returns errStopping — without publishing or
+// persisting anything — once shutdown begins, so a partially processed index (for
+// example, one whose exiftool process was killed along with the app) is never saved.
+func (g *Gallery) rescan() error {
 
 	start := time.Now()
 	info, err := os.Stat(g.root)
@@ -409,9 +475,22 @@ func (g *Gallery) Rescan() error {
 	}
 
 	var jobs []fileJob
+	var unreadable []string // paths skipped because they couldn't be read
 	walkErr := filepath.WalkDir(g.root, func(path string, entry fs.DirEntry, err error) error {
+		if g.stopCtx.Err() != nil {
+			return errStopping
+		}
 		if err != nil {
-			return err
+			if path == g.root {
+				return err
+			}
+			// Skip a folder (or file) we can't read rather than failing the whole
+			// index, which would leave the gallery stuck on "Indexing…".
+			unreadable = append(unreadable, path)
+			if entry != nil && entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if entry.IsDir() || !jpgPattern.MatchString(entry.Name()) {
 			return nil
@@ -454,12 +533,16 @@ func (g *Gallery) Rescan() error {
 		}
 	}
 
+	skip := make([]bool, len(jobs)) // files found unreadable while processing
 	if len(toProcess) > 0 {
 		// exiftool is fastest in batch mode, so extract all changed files up front
 		// (serially, since the exiftool process isn't concurrency-safe); the worker
 		// pool then just assembles Photos, falling back to the built-in reader for
 		// any file exiftool couldn't handle.
-		prefetched := g.extractExifBatch(jobs, toProcess)
+		prefetched, err := g.extractExifBatch(jobs, toProcess)
+		if err != nil {
+			return err
+		}
 
 		workers := runtime.NumCPU()
 		if workers > 8 {
@@ -473,6 +556,18 @@ func (g *Gallery) Rescan() error {
 				defer wg.Done()
 				for idx := range queue {
 					j := jobs[idx]
+					if g.stopCtx.Err() != nil {
+						continue // drain the queue; results are discarded below
+					}
+					// An unreadable file is left out of the index and not cached, so
+					// it is picked up once its permissions are fixed. (exiftool reports
+					// such files as having no metadata rather than as an error.)
+					if f, err := os.Open(j.abs); err != nil {
+						skip[idx] = true
+						continue
+					} else {
+						f.Close()
+					}
 					md, ok := prefetched[j.abs]
 					if !ok {
 						if m, err := readMetadata(j.abs); err == nil {
@@ -493,6 +588,20 @@ func (g *Gallery) Rescan() error {
 		close(queue)
 		wg.Wait()
 	}
+	if g.stopCtx.Err() != nil {
+		return errStopping
+	}
+
+	kept := photos[:0]
+	for i, p := range photos {
+		if skip[i] {
+			unreadable = append(unreadable, jobs[i].abs)
+		} else {
+			kept = append(kept, p)
+		}
+	}
+	photos = kept
+	g.reportUnreadable(unreadable)
 
 	sort.Slice(photos, func(i, j int) bool {
 		if photos[i].TakenAt.Equal(photos[j].TakenAt) {
@@ -511,9 +620,10 @@ func (g *Gallery) Rescan() error {
 	g.mu.Unlock()
 
 	log.Printf("indexed %d photos in %d folders, %d keywords (%d new/changed, %d reused) in %s",
-		len(photos), countFolders(tree), len(keywords), len(toProcess), len(jobs)-len(toProcess), time.Since(start).Round(time.Millisecond))
+		len(photos), countFolders(tree), len(keywords), len(toProcess)-countTrue(skip), len(jobs)-len(toProcess), time.Since(start).Round(time.Millisecond))
 
 	// Persist only when the index actually changed, so idle rescans don't rewrite.
+	// (Unreadable files are absent from newCache, so they are retried next time.)
 	if len(toProcess) > 0 || len(newCache) != len(prev) {
 		saveCache(g.cachePath, newCache)
 	}
@@ -535,11 +645,8 @@ func (g *Gallery) HandleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gallery) HandleAlbum(w http.ResponseWriter, r *http.Request) {
-	albumPath := strings.TrimPrefix(r.URL.Path, "/albums/")
-	albumPath = strings.Trim(albumPath, "/")
-	if unescaped, err := url.PathUnescape(albumPath); err == nil {
-		albumPath = unescaped
-	}
+	// r.URL.Path is already percent-decoded; don't decode it a second time.
+	albumPath := strings.Trim(strings.TrimPrefix(r.URL.Path, "/albums/"), "/")
 	if albumPath == "" {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
@@ -679,46 +786,93 @@ func buildPhoto(absPath, relPath, albumPath string, modTime time.Time, md metada
 	return photo
 }
 
-// extractMetadata returns a photo's metadata using exiftool when available, or the
-// built-in reader as a fallback (the two produce equivalent metadata structs).
-func (g *Gallery) extractMetadata(absPath string) metadata {
-	if g.et != nil {
-		results := g.et.ExtractMetadata(absPath)
-		if len(results) == 1 && results[0].Err == nil {
-			return metadataFromExiftool(results[0])
-		}
-	}
-	if md, err := readMetadata(absPath); err == nil {
-		return md
-	}
-	return metadata{}
-}
-
-// extractExifBatch runs exiftool over the files that need processing, in chunks,
-// returning metadata keyed by absolute path. Returns nil when exiftool is absent
+// extractExifBatch runs exiftool over the files that need processing, returning
+// metadata keyed by absolute path. Returns nil when exiftool is unavailable
 // (callers then fall back to the built-in reader per file).
-func (g *Gallery) extractExifBatch(jobs []fileJob, idxs []int) map[string]metadata {
-	if g.et == nil {
-		return nil
+//
+// If the exiftool process dies or hangs mid-run, it is restarted and picks up
+// where it left off, rather than letting the remaining files silently fall back
+// to the less complete built-in reader (and be cached that way for good). A file
+// that fails twice in a row is left to the built-in reader. If exiftool can't be
+// restarted, or shutdown begins, the rescan is aborted and nothing is saved.
+func (g *Gallery) extractExifBatch(jobs []fileJob, idxs []int) (map[string]metadata, error) {
+	if !g.useExiftool {
+		return nil, nil
 	}
-	paths := make([]string, len(idxs))
+	remaining := make([]string, len(idxs))
 	for i, idx := range idxs {
-		paths[i] = jobs[idx].abs
+		remaining[i] = jobs[idx].abs
 	}
-	out := make(map[string]metadata, len(paths))
-	const chunk = 200
-	for start := 0; start < len(paths); start += chunk {
-		end := start + chunk
-		if end > len(paths) {
-			end = len(paths)
+	out := make(map[string]metadata, len(remaining))
+	stalls := 0
+	for len(remaining) > 0 {
+		if g.stopCtx.Err() != nil {
+			return nil, errStopping
 		}
-		for _, fm := range g.et.ExtractMetadata(paths[start:end]...) {
-			if fm.Err == nil {
-				out[fm.File] = metadataFromExiftool(fm)
+		if g.et == nil {
+			et, err := startExiftool()
+			if err != nil {
+				return nil, fmt.Errorf("restart exiftool: %w (rescan aborted, index unchanged)", err)
+			}
+			g.et = et
+		}
+		results, err := g.et.extract(g.stopCtx, remaining)
+		for _, r := range results {
+			if r.Err == nil {
+				out[r.File] = metadataFromExiftool(r)
 			}
 		}
+		remaining = remaining[len(results):]
+		if err == nil {
+			continue
+		}
+		g.et.close()
+		g.et = nil
+		if g.stopCtx.Err() != nil {
+			return nil, errStopping
+		}
+		if len(results) > 0 {
+			stalls = 0
+		} else if stalls++; stalls >= 2 && len(remaining) > 0 {
+			log.Printf("exiftool failed twice on %s; using the built-in reader for it", remaining[0])
+			remaining, stalls = remaining[1:], 0
+		}
+		log.Printf("%v; restarting it", err)
 	}
-	return out
+	return out, nil
+}
+
+// reportUnreadable logs the paths a rescan had to skip for lack of permission or
+// other read errors — only when that set changes, so a persistent problem is
+// reported once rather than on every rescan.
+func (g *Gallery) reportUnreadable(paths []string) {
+	summary := ""
+	if len(paths) > 0 {
+		shown := paths
+		if len(shown) > 5 {
+			shown = shown[:5]
+		}
+		summary = fmt.Sprintf("%d unreadable (e.g. %s)", len(paths), strings.Join(shown, ", "))
+	}
+	if summary == g.lastIssues {
+		return
+	}
+	g.lastIssues = summary
+	if summary == "" {
+		log.Printf("all previously unreadable photos and folders are now readable")
+		return
+	}
+	log.Printf("WARNING: skipped %s. Check that they are readable by the user the gallery runs as (in Docker, set PUID/PGID to match the photos' owner).", summary)
+}
+
+func countTrue(b []bool) int {
+	n := 0
+	for _, v := range b {
+		if v {
+			n++
+		}
+	}
+	return n
 }
 
 // photoOrient returns the stored EXIF orientation for an indexed photo (by media
@@ -732,10 +886,17 @@ func (g *Gallery) photoOrient(mediaPath string) int {
 	return 1
 }
 
-// Close releases the exiftool subprocess, if any.
+// Close releases the exiftool subprocess, if any. A rescan in progress is told to
+// stop (discarding its partial results) and Close waits for it, which takes at
+// most a moment; later rescans are no-ops.
 func (g *Gallery) Close() {
+	g.stop() // abort a running rescan at its next checkpoint, killing exiftool mid-call
+	g.rescanMu.Lock()
+	defer g.rescanMu.Unlock()
+	g.closed = true
 	if g.et != nil {
-		_ = g.et.Close()
+		g.et.close()
+		g.et = nil
 	}
 }
 
@@ -825,7 +986,7 @@ func readMetadata(path string) (metadata, error) {
 // metadataFromExiftool maps exiftool's fields onto our metadata struct. exiftool's
 // print conversions give friendly values (decoded lens names, "50.0 mm", "1/250"),
 // so most are used as-is.
-func metadataFromExiftool(fm exiftool.FileMetadata) metadata {
+func metadataFromExiftool(fm exifResult) metadata {
 	md := metadata{}
 
 	for _, key := range []string{"DateTimeOriginal", "SubSecDateTimeOriginal", "CreateDate", "ModifyDate"} {
@@ -877,7 +1038,7 @@ func metadataFromExiftool(fm exiftool.FileMetadata) metadata {
 }
 
 // fmStr reads a field as a trimmed string, formatting numeric/bool values.
-func fmStr(fm exiftool.FileMetadata, key string) string {
+func fmStr(fm exifResult, key string) string {
 	v, ok := fm.Fields[key]
 	if !ok {
 		return ""
@@ -898,7 +1059,7 @@ func fmStr(fm exiftool.FileMetadata, key string) string {
 }
 
 // fmInt reads a field as an int (exiftool numbers arrive as float64).
-func fmInt(fm exiftool.FileMetadata, key string) int {
+func fmInt(fm exifResult, key string) int {
 	switch x := fm.Fields[key].(type) {
 	case float64:
 		return int(x)
@@ -913,7 +1074,7 @@ func fmInt(fm exiftool.FileMetadata, key string) int {
 }
 
 // fmStrings reads a field that may be a single value or a list (e.g. Keywords).
-func fmStrings(fm exiftool.FileMetadata, key string) []string {
+func fmStrings(fm exifResult, key string) []string {
 	v, ok := fm.Fields[key]
 	if !ok {
 		return nil

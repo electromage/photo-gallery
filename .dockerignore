@@ -1,0 +1,8 @@
+# Keep local config, photos, caches, and VCS data out of the build context (and
+# out of the build stage's layers).
+.git
+.env
+photos
+gallery-cache.gob*
+gallery-thumbs
+photo-gallery
